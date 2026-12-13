@@ -23,6 +23,7 @@ from ._buffers import (
 from .kernels.config import num_sms_per_device
 from .kernels.pdl import pdl_launch_kwargs
 from .kernels.triton.dist_dispatch_routing_kernel import (
+    _routed_gemm_tile_predicates_kernel,
     _triton_clear_decode_routing_state,
     _triton_decode_dispatch_routing,
     _triton_dispatch_routing_combine,
@@ -1222,3 +1223,30 @@ def dist_dispatch_routing(
         fwd_gather_ptrs=fwd_gather_ptrs,
         scatter_ptrs=scatter_ptrs,
     )
+
+
+def routed_gemm_tile_predicates(
+    counts_E: torch.Tensor, recompute_1: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Build complementary BM128/BM256 launch predicates without synchronizing the host.
+
+    Args:
+        counts_E: Device vector of actual rows for each local expert.
+        recompute_1: Optional device planner predicate for activation recomputation.
+
+    Returns:
+        A new int32 device vector. The first pair selects a tile. The optional
+        second pair selects the same tile only when the planner requests recomputation.
+    """
+    groups = counts_E.numel()
+    flags = torch.empty(
+        2 if recompute_1 is None else 4, dtype=torch.int32, device=counts_E.device
+    )
+    _routed_gemm_tile_predicates_kernel[(1,)](
+        counts_E,
+        flags,
+        recompute_1,
+        GROUPS=groups,
+        BLOCK=triton.next_power_of_2(groups),
+    )
+    return flags

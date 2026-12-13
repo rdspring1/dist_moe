@@ -996,3 +996,20 @@ def _triton_dispatch_routing_combine(  # noqa: C901
                 tl.store(fwd_gather_ptrs_ptr + pad_block, 0, mask=pad_mask)
                 tl.store(scatter_ptrs_ptr + pad_block, 0, mask=pad_mask)
                 pad_offset += block_size_t
+
+
+@triton.jit
+def _routed_gemm_tile_predicates_kernel(
+    counts, flags, recompute, GROUPS: tl.constexpr, BLOCK: tl.constexpr
+):
+    experts = tl.arange(0, BLOCK)
+    rows = tl.load(counts + experts, mask=experts < GROUPS, other=0).to(tl.int64)
+    small_tiles = tl.sum((rows + 127) // 128, axis=0)
+    large_tiles = tl.sum((rows + 255) // 256, axis=0)
+    small = 2 * small_tiles <= 3 * large_tiles
+    tl.store(flags, small.to(tl.int32))
+    tl.store(flags + 1, (~small).to(tl.int32))
+    if recompute is not None:
+        active = tl.load(recompute) != 0
+        tl.store(flags + 2, (small & active).to(tl.int32))
+        tl.store(flags + 3, ((~small) & active).to(tl.int32))

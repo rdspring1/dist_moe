@@ -45,6 +45,7 @@ def _blockscaled_inference_config(  # noqa: C901 -- retain the source policy as 
     interleaved_fc13: bool,
     config: dict[str, int | bool] | None = None,
     input_dtype: torch.dtype = torch.bfloat16,
+    sm107: bool = False,
 ) -> dict[str, int | bool] | None:
     """Resolve the source inference policy without framework-owned state.
 
@@ -61,6 +62,7 @@ def _blockscaled_inference_config(  # noqa: C901 -- retain the source policy as 
         interleaved_fc13: Whether prepared W13 rows use the inference layout.
         config: Explicit config, which bypasses automatic inference selection.
         input_dtype: Native input dtype used by the compact-row admission gate.
+        sm107: Whether the target supports the SM107 MMA specialization.
 
     Returns:
         Source-selected config, or None when ordinary source defaults apply.
@@ -115,6 +117,10 @@ def _blockscaled_inference_config(  # noqa: C901 -- retain the source policy as 
             )
         ):
             compact_n = min(256, max(64, ((3 * num_tokens_per_expert + 63) // 64) * 32))
+            # Runtime N tails keep the balanced tile narrow. A full 256-row
+            # physical tile lets busy experts reuse each weight load over more rows.
+            if sm107 and resolved["NUM_MMAS"] == 1 and num_tokens_per_expert >= 128:
+                compact_n = 256
             if compact_n == 96 and format is MXFP8_E4M3 and resolved["NUM_MMAS"] == 1:
                 compact_n = 128
             if resolved["NUM_MMAS"] == 1 or (
@@ -154,7 +160,17 @@ def _blockscaled_inference_config(  # noqa: C901 -- retain the source policy as 
                 num_mmas=int(resolved["NUM_MMAS"]),
                 num_tmem_buffers=2,
             )
-            if independent_cols > SM100_TMEM_COLS:
+            # On SM107 the compact NVFP4 tile can keep its scales above two
+            # independent N256 accumulators using an exclusive allocation.
+            if (
+                sm107
+                and format is NVFP4
+                and resolved.get("COMPACT_DECODE_ROWS", False)
+                and resolved["BLOCK_SIZE_N"] == 256
+                and resolved["BLOCK_SIZE_M"] == 256
+            ):
+                resolved["EXCLUSIVE_TMEM"] = True
+            elif independent_cols > SM100_TMEM_COLS:
                 sf_cols = independent_cols - 2 * int(resolved["BLOCK_SIZE_N"])
                 overlap_cols = estimate_blockscaled_tmem_cols(
                     block_m=int(resolved["BLOCK_SIZE_M"]),
@@ -211,6 +227,7 @@ def _blockscaled_inference_config(  # noqa: C901 -- retain the source policy as 
                 or multiple is None
                 or routing_capacity % multiple == 0
             ):
+                narrowed.pop("EXCLUSIVE_TMEM", None)
                 return narrowed
         # Mega pads each expert's rows to `routing_multiple`, and routing raises unless
         # it is a power of two (`_normalize_m_multiple_of`). So skip a tile such as 224

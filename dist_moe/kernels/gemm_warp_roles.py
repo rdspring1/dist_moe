@@ -20,9 +20,11 @@ from . import sm103_blockscaled_helpers as sm103
 from .blockscaled_gemm_tiles import (
     _blockscaled_mma_consumer_tile,
     _blockscaled_tma_load_tile,
+    _tma_b_for_mma_n,
     _sm103_mma_consumer_tile,
 )
 from .blockscaled_grouped_gemm import (
+    MXFP8_E4M3,
     NVFP4,
 )
 from .combine_swiglu_quant import (
@@ -1039,7 +1041,11 @@ def _gemm_tma_warp(  # noqa: C901
                                     data_desc = None
                                     scale_desc = None
                                 weight_l2_policy = _weight_l2_policy(
-                                    work.full_n_size, params.BLOCK_SIZE_N
+                                    work.full_n_size,
+                                    params.BLOCK_SIZE_N,
+                                    normal_on_sm107=(
+                                        format is MXFP8_E4M3 and params.NATIVE_MMA_TAILS
+                                    ),
                                 )
                                 if cutlass.const_expr(params.USE_SM103_ULTRA):
                                     seg_tx = (fc13_seg_tx, fc2_seg_tx)[gemm_idx]
@@ -1181,21 +1187,12 @@ def _gemm_tma_warp(  # noqa: C901
                                         )
                                         if cutlass.const_expr(params.NATIVE_MMA_TAILS):
                                             valid_n = work.mma_n
-                                        delta = sync.cluster_cta_rank * (
-                                            (
-                                                valid_n
-                                                - cutlass.Int32(params.BLOCK_SIZE_N)
-                                            )
-                                            // cutlass.Int32(2)
-                                        )
-                                        origin = cute.make_tensor(
-                                            gB.iterator, b_layouts[gemm_idx]
-                                        )
-                                        shifted = cute.domain_offset(
-                                            (delta, 0, 0), origin
-                                        )
-                                        gB = cute.make_tensor(
-                                            shifted.iterator, gB.layout
+                                        gB = _tma_b_for_mma_n(
+                                            gB,
+                                            b_layouts[gemm_idx],
+                                            valid_n,
+                                            params.BLOCK_SIZE_N,
+                                            sync.cluster_cta_rank,
                                         )
                                     accum_cnt_smem = _blockscaled_tma_load_pair_tile(
                                         sync,

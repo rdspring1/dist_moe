@@ -654,13 +654,14 @@ def grouped_gemm_wgrad(
     num_n_clusters: int | None = None,
     local_rank: int = 0,
     world_size: int = 1,
-    static_scheduler: bool = False,
+    static_scheduler: bool | None = None,
     conditional_execution: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute ``wgrad[g] = dy[g].T @ x[g]`` for each group.
 
     ``num_n_clusters=None`` picks the raster from the operand working set
-    (``_wgrad_raster``).
+    (``_wgrad_raster``). Automatic scheduling uses static assignment for a full
+    wave of weight tiles per expert on SM107.
 
     Two supported storage modes:
       * Direct (``activation_buffer is None``): ``dy`` and ``x`` are real
@@ -728,6 +729,13 @@ def grouped_gemm_wgrad(
     cfg = grouped_gemm_configs_for_dtype(dy.dtype)[config]
     NUM_CTAS = cfg["NUM_CTAS"]
     num_clusters = max(1, num_sms // NUM_CTAS)
+    if static_scheduler is None:
+        weight_tiles = (N // cfg["BLOCK_SIZE_M"]) * (K_in // cfg["BLOCK_SIZE_N"])
+        static_scheduler = (
+            dy.dtype is torch.bfloat16
+            and torch.cuda.get_device_capability(dy.device) == (10, 7)
+            and weight_tiles >= num_clusters
+        )
     if num_n_clusters is None:
         force_n_major, num_n_clusters = _wgrad_raster(
             force_n_major, use_ab, N, K_in, GM, G, cfg, num_clusters, x.element_size()

@@ -9,7 +9,7 @@ description = "CuTe DSL distributed mixture-of-experts kernels for PyTorch"
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
-requires-python = ">=3.11,<3.13"
+requires-python = ">=3.11,<3.15"
 authors = [
     {name = "Meta Platforms, Inc."},
 ]
@@ -24,7 +24,7 @@ classifiers = [
 dependencies = [
     "apache-tvm-ffi>=0.1.10,<0.2",
     "cuda-python>=13.1,<14",
-    "nvidia-cutlass-dsl[cu13]>=4.6.0.dev0,<=4.8.0",
+    "nvidia-cutlass-dsl[cu13]>=4.6.0.dev0,<=4.9.0",
     "packaging",
     "torch>=2.14",
     "triton>=3.8,<3.10",

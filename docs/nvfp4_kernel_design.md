@@ -130,6 +130,12 @@ reduce its block maxima, and publish packed H2, blocked E4M3 scales, and the
 FP32 inverse row scale. MXFP8 has no per-token global scale and can quantize
 interleaved H2 in the epilogue without this dense staging.
 
+On SM107, a compact 256-row tile can use an exclusive 576-column TMEM
+allocation. Two 256-column FP32 accumulators occupy separate regions, with
+room for both scale operands. The two-CTA cluster holds the allocation
+permit until the epilogue releases TMEM. The wider producer topology can
+quantize multiple H2 rows concurrently while the MMA warp consumes tiles.
+
 Eligible Mega configurations use a scheduler relay to publish shared chunk
 work records to TMA, MMA, and epilogue roles. FC2 consumes H2 only after its
 quantization counter is ready. Relay records do not replace the row-readiness

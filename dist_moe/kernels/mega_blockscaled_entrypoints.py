@@ -799,11 +799,7 @@ def dispatch_bprop_kernel(  # noqa: C901
         cute.arch.cluster_wait()
 
     if warp_idx == self.EPILOG_WARP_IDS[0]:
-        cute.arch.alloc_tmem(
-            self.num_tmem_alloc_cols,
-            tmem_holding_buf,
-            is_two_cta=(self.NUM_CTAS == 2),
-        )
+        self._allocate_tmem(tmem_holding_buf)
 
     metadata_smem_ptr = cute.recast_ptr(
         storage.tensormap_buffer.data_ptr(), dtype=cutlass.Int32
@@ -1042,7 +1038,10 @@ def dispatch_bprop_kernel(  # noqa: C901
             work_info_smem_ptr=work_info_smem_ptr,
             use_device_tensormaps=use_device_tensormaps,
         )
-        if warp_idx == self.EPILOG_WARP_IDS[0]:
+        if (
+            cutlass.const_expr(not self.EXCLUSIVE_TMEM)
+            and warp_idx == self.EPILOG_WARP_IDS[0]
+        ):
             cute.arch.relinquish_tmem_alloc_permit(is_two_cta=(self.NUM_CTAS == 2))
         cute.arch.barrier(
             barrier_id=_BAR_EPILOG_SYNC,
@@ -1055,11 +1054,7 @@ def dispatch_bprop_kernel(  # noqa: C901
                     peer_cta_rank_in_cluster=cluster_cta_rank ^ 1,
                 )
                 cute.arch.mbarrier_wait(tmem_dealloc_mbar, 0)
-            cute.arch.dealloc_tmem(
-                tmem_ptr,
-                self.num_tmem_alloc_cols,
-                is_two_cta=(self.NUM_CTAS == 2),
-            )
+            self._deallocate_tmem(tmem_ptr)
     else:
         if cutlass.const_expr(self.mode == self.MEGA_FORWARD_MODE):
             if (warp_idx >= self.DISPATCH_QUANT_FIRST_WARP) & (

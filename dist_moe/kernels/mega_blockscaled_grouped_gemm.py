@@ -36,6 +36,7 @@ from .activation_buffer_kernel import (
     _empty_qdata,
     _prepare_activation_buffer_launch_args,
 )
+from .blockscaled_config import _use_sm107_two_atom_wgrad
 from .blockscaled_grouped_gemm import (
     _compile_or_get,
     _config_cache_key,
@@ -1082,7 +1083,12 @@ def _cute_mega_blockscaled_grouped_gemm_dispatch_bprop(  # noqa: C901
                 problem_type=_DGRAD,
             )
         )
-        config["STATIC_SCHEDULER"] = False
+        wgrad_tiles = (k // config["BLOCK_SIZE_M"]) * (n // config["BLOCK_SIZE_N"])
+        config["STATIC_SCHEDULER"] = (
+            format is MXFP8_E4M3
+            and torch.cuda.get_device_capability(w.device) == (10, 7)
+            and wgrad_tiles >= max(1, num_sms // config["NUM_CTAS"])
+        )
         if config.get("EPILOGUE_SUBTILE") == 2:
             # Mega bprop needs subtile 4 to avoid epilogue register spills.
             config["EPILOGUE_SUBTILE"] = 4
@@ -1481,6 +1487,30 @@ def _cute_mega_blockscaled_grouped_gemm_combine_bprop(  # noqa: C901
         config["NUM_SMEM_BUFFERS"] = 6
         config["NUM_C_STAGES"] = 1
         config["EPILOGUE_SUBTILE"] = 4
+        if (
+            format is MXFP8_E4M3
+            and torch.cuda.get_device_capability(w.device) == (10, 7)
+            and _resolve_wgrad_out_dtype(wgrad_out_dtype, dw) is torch.bfloat16
+            and _use_sm107_two_atom_wgrad(
+                config,
+                output_m=hidden_dim,
+                output_n=dxy_dim,
+                max_rows=rows,
+                groups=split_sizes.numel(),
+                num_sms=num_sms,
+            )
+        ):
+            config.update(
+                BLOCK_SIZE_M=512,
+                BLOCK_SIZE_N=256,
+                NUM_MMAS=2,
+                NUM_TMEM_BUFFERS=1,
+                OVERLAPPING_ACCUM=False,
+                EXCLUSIVE_TMEM=True,
+                NUM_SMEM_BUFFERS=3,
+                NUM_C_STAGES=2,
+                EPILOGUE_SUBTILE=4,
+            )
     else:
         config = dict(config)
         config.setdefault("STATIC_SCHEDULER", False)

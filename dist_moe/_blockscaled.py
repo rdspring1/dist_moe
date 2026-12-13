@@ -56,6 +56,9 @@ from ._buffers import (
 )
 from ._context import _get_context, _reshape_weights
 from ._execution import (
+    _launch_routed_gemm,
+    _RoutedGemmTiles,
+    _supports_routed_gemm_tiles,
     _KernelAutogradContext,
     _postprocess_wgrad,
     _resolve_parameter_grad_destinations,
@@ -75,6 +78,7 @@ from ._postprocess import (
 )
 from ._quantization import quantize_for_format
 from ._routing_metadata import (
+    routed_gemm_tile_predicates,
     dist_dispatch_routing,
 )
 from ._triton_ops import (
@@ -1493,6 +1497,10 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 interleaved_fc13=blockscaled_cfg.interleaved_fc13,
                 config=config,
                 input_dtype=input_dtype,
+                sm107=(
+                    static_inference_storage
+                    and torch.cuda.get_device_capability(x_TD.device) == (10, 7)
+                ),
             )
             compute = replace(compute, config=config)
         blockscaled_dispatch = compute.uses_blockscaled_dispatch(
@@ -1852,12 +1860,23 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         forward_plan is not None
                         and forward_plan.blockscaled is not None
                     )
+                    routed_tiles = _staged_routed_tiles(
+                        blockscaled_cfg,
+                        config,
+                        num_tokens_per_local_expert_E,
+                        num_tokens * topk,
+                        hidden_dim,
+                        intermediate_dim,
+                        num_sms,
+                    )
                     gemm_m_multiple = (
                         _inference_routing_multiple(config, mega=False)
                         if inference_mode and config is not None
                         else dist_bs_gemm.DEFAULT_M_MULTIPLE_OF
                     )
-                    dist_blockscaled_grouped_gemm_fprop_dispatch(
+                    _launch_routed_gemm(
+                        dist_blockscaled_grouped_gemm_fprop_dispatch,
+                        routed_tiles,
                         x=x_TD,
                         w=w13_handle.blockscaled.w_q_fprop,
                         w_scale=w13_handle.blockscaled.w_scale_fprop,
@@ -1886,38 +1905,36 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         (capacity_rows, 2 * intermediate_dim),
                         input_dtype,
                     )
-                    combine_result = (
-                        dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(
-                            h1_M2F=h1_placeholder,
-                            w=w2_handle.blockscaled.w_q_fprop,
-                            w_scale=w2_handle.blockscaled.w_scale_fprop,
-                            num_tokens_per_local_expert_E=num_tokens_per_local_expert_E,
-                            scatter_ptrs=combine_scatter_ptrs,
-                            symm_mem_buffer=combine_buffer,
-                            format=blockscaled_cfg.format,
-                            layout=dist_bs_gemm.DEFAULT_LAYOUT,
-                            out_dtype=input_dtype,
-                            num_sms=num_sms,
-                            sync_peers=False,
-                            config=config,
-                            m_multiple_of=gemm_m_multiple,
-                            num_output_tokens=num_tokens,
-                            return_wgrad_quant=save_col_quant,
-                            swiglu_fast_math=blockscaled_cfg.fast_math,
-                            swiglu_clamped=activation == _SWIGLU_CLAMPED,
-                            swiglu_alpha=swiglu_alpha,
-                            swiglu_limit=swiglu_limit,
-                            situ_glu=activation == _SITU_GLU,
-                            situ_glu_gate_beta=situ_glu_gate_beta,
-                            situ_glu_up_beta=situ_glu_up_beta,
-                            activation_buffer=activation_buffer.buffer,
-                            activation_offsets=forward_plan.blockscaled.combine_offsets,
-                            num_recv_tokens=capacity_rows,
-                            w_global_scale_inv=(
-                                w2_handle.blockscaled.w_global_scale_inv
-                            ),
-                            derive_pipeline_depth=auto_inference_tuning,
-                        )
+                    combine_result = _launch_routed_gemm(
+                        dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine,
+                        routed_tiles,
+                        h1_M2F=h1_placeholder,
+                        w=w2_handle.blockscaled.w_q_fprop,
+                        w_scale=w2_handle.blockscaled.w_scale_fprop,
+                        num_tokens_per_local_expert_E=num_tokens_per_local_expert_E,
+                        scatter_ptrs=combine_scatter_ptrs,
+                        symm_mem_buffer=combine_buffer,
+                        format=blockscaled_cfg.format,
+                        layout=dist_bs_gemm.DEFAULT_LAYOUT,
+                        out_dtype=input_dtype,
+                        num_sms=num_sms,
+                        sync_peers=False,
+                        config=config,
+                        m_multiple_of=gemm_m_multiple,
+                        num_output_tokens=num_tokens,
+                        return_wgrad_quant=save_col_quant,
+                        swiglu_fast_math=blockscaled_cfg.fast_math,
+                        swiglu_clamped=activation == _SWIGLU_CLAMPED,
+                        swiglu_alpha=swiglu_alpha,
+                        swiglu_limit=swiglu_limit,
+                        situ_glu=activation == _SITU_GLU,
+                        situ_glu_gate_beta=situ_glu_gate_beta,
+                        situ_glu_up_beta=situ_glu_up_beta,
+                        activation_buffer=activation_buffer.buffer,
+                        activation_offsets=forward_plan.blockscaled.combine_offsets,
+                        num_recv_tokens=capacity_rows,
+                        w_global_scale_inv=(w2_handle.blockscaled.w_global_scale_inv),
+                        derive_pipeline_depth=auto_inference_tuning,
                     )
                     # Training also emits the column-quantized WGRAD operand;
                     # inference returns only the combined output tensor.
@@ -2267,9 +2284,31 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         activation_buffer=activation_buffer.buffer,
                         activation_offsets=backward_plan.blockscaled.recompute_mega_offsets,
                         conditional_execution=conditional_recompute,
-                    )[0]
+                        estimate_recv_num_tokens=(
+                            min(num_tokens * topk, capacity_rows)
+                            if save_col_quant
+                            and blockscaled_cfg.format is BlockScaledFormat.MXFP8_E4M3
+                            and torch.cuda.get_device_capability(w13_compute_EFD.device)
+                            == (10, 7)
+                            else None
+                        ),
+                    )[
+                        0
+                    ]
                 else:
-                    dist_blockscaled_grouped_gemm_fprop_dispatch(
+                    routed_tiles = _staged_routed_tiles(
+                        blockscaled_cfg,
+                        config,
+                        num_tokens_per_local_expert_E,
+                        num_tokens * topk,
+                        model_config.hidden_dim,
+                        model_config.intermediate_dim,
+                        num_sms,
+                        conditional_recompute,
+                    )
+                    _launch_routed_gemm(
+                        dist_blockscaled_grouped_gemm_fprop_dispatch,
+                        routed_tiles,
                         x=x_placeholder,
                         w=w13_handle.blockscaled.w_q_fprop,
                         w_scale=w13_handle.blockscaled.w_scale_fprop,
@@ -2299,7 +2338,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         model_config.dtype,
                     )
                     # Training also emits the column-quantized WGRAD operand.
-                    recomputed_combine = dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(
+                    recomputed_combine = _launch_routed_gemm(
+                        dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine,
+                        routed_tiles,
                         h1_M2F=h1_placeholder,
                         w=w2_handle.blockscaled.w_q_fprop,
                         w_scale=w2_handle.blockscaled.w_scale_fprop,
@@ -2436,7 +2477,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         )
                     )
                 else:
-                    dist_blockscaled_grouped_gemm_dgrad_dispatch(
+                    _launch_routed_gemm(
+                        dist_blockscaled_grouped_gemm_dgrad_dispatch,
+                        routed_tiles,
                         dy=grad_h3,
                         w=w2_handle.blockscaled.w_q_dgrad,
                         w_scale_dgrad=w2_handle.blockscaled.w_scale_dgrad,
@@ -2556,34 +2599,34 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         )
                     )
                 else:
-                    grad_x_gathered, _ = (
-                        dist_blockscaled_grouped_gemm_dgrad_swiglu_bwd_combine(
-                            grad_h2_MF=grad_h2_placeholder,
-                            h1_M2F=h1_placeholder,
-                            w=w13_handle.blockscaled.w_q_dgrad,
-                            w_scale_dgrad=w13_handle.blockscaled.w_scale_dgrad,
-                            num_tokens_per_local_expert_E=num_tokens_per_local_expert_E,
-                            scatter_ptrs=dispatch_bwd_gather_ptrs,
-                            symm_mem_buffer=dispatch_buffer,
-                            format=blockscaled_cfg.format,
-                            layout=dist_bs_gemm.DEFAULT_LAYOUT,
-                            out_dtype=model_config.dtype,
-                            num_sms=num_sms,
-                            sync_peers=False,
-                            config=config,
-                            m_multiple_of=dist_bs_gemm.DEFAULT_M_MULTIPLE_OF,
-                            num_output_tokens=num_tokens,
-                            swiglu_fast_math=blockscaled_cfg.fast_math,
-                            swiglu_clamped=activation == _SWIGLU_CLAMPED,
-                            swiglu_alpha=swiglu_alpha,
-                            swiglu_limit=swiglu_limit,
-                            situ_glu=activation == _SITU_GLU,
-                            situ_glu_gate_beta=situ_glu_gate_beta,
-                            situ_glu_up_beta=situ_glu_up_beta,
-                            activation_buffer=activation_buffer.buffer,
-                            activation_offsets=backward_plan.blockscaled.fc13_dgrad_offsets,
-                            num_recv_tokens=capacity_rows,
-                        )
+                    grad_x_gathered, _ = _launch_routed_gemm(
+                        dist_blockscaled_grouped_gemm_dgrad_swiglu_bwd_combine,
+                        routed_tiles,
+                        grad_h2_MF=grad_h2_placeholder,
+                        h1_M2F=h1_placeholder,
+                        w=w13_handle.blockscaled.w_q_dgrad,
+                        w_scale_dgrad=w13_handle.blockscaled.w_scale_dgrad,
+                        num_tokens_per_local_expert_E=num_tokens_per_local_expert_E,
+                        scatter_ptrs=dispatch_bwd_gather_ptrs,
+                        symm_mem_buffer=dispatch_buffer,
+                        format=blockscaled_cfg.format,
+                        layout=dist_bs_gemm.DEFAULT_LAYOUT,
+                        out_dtype=model_config.dtype,
+                        num_sms=num_sms,
+                        sync_peers=False,
+                        config=config,
+                        m_multiple_of=dist_bs_gemm.DEFAULT_M_MULTIPLE_OF,
+                        num_output_tokens=num_tokens,
+                        swiglu_fast_math=blockscaled_cfg.fast_math,
+                        swiglu_clamped=activation == _SWIGLU_CLAMPED,
+                        swiglu_alpha=swiglu_alpha,
+                        swiglu_limit=swiglu_limit,
+                        situ_glu=activation == _SITU_GLU,
+                        situ_glu_gate_beta=situ_glu_gate_beta,
+                        situ_glu_up_beta=situ_glu_up_beta,
+                        activation_buffer=activation_buffer.buffer,
+                        activation_offsets=backward_plan.blockscaled.fc13_dgrad_offsets,
+                        num_recv_tokens=capacity_rows,
                     )
 
             if not fused_dgrad_wgrad and w13_wgrad_out is None:
@@ -3277,6 +3320,39 @@ def _fake_weight_state(
         (groups * cols, rows // vector_size), dtype=scale_dtype
     )
     return q_fprop, scale_fprop, q_dgrad, scale_dgrad, _empty_private_state(weight)
+
+
+def _staged_routed_tiles(
+    policy: _BlockscaledConfig,
+    config: dict | None,
+    counts_E: torch.Tensor,
+    routed_rows: int,
+    hidden_dim: int,
+    intermediate_dim: int,
+    num_sms: int | None,
+    recompute_1: torch.Tensor | None = None,
+) -> _RoutedGemmTiles | None:
+    """Select physical N128 for lightly occupied staged MXFP8 token tiles."""
+    if (
+        config is not None
+        or policy.format is not BlockScaledFormat.MXFP8_E4M3
+        or not _supports_routed_gemm_tiles(
+            counts_E,
+            routed_rows,
+            hidden_dim,
+            intermediate_dim,
+            num_sms,
+            min_rows_per_expert=64,
+        )
+    ):
+        return None
+    from .kernels.blockscaled_config import blockscaled_training_config
+
+    narrow = blockscaled_training_config(MXFP8_E4M3)
+    narrow.update(BLOCK_SIZE_N=128, OVERLAPPING_ACCUM=False, STATIC_SCHEDULER=True)
+    return _RoutedGemmTiles(
+        routed_gemm_tile_predicates(counts_E, recompute_1), narrow, None
+    )
 
 
 def _blockscaled_compute_config(

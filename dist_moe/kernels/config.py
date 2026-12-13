@@ -64,6 +64,7 @@ MIN_CLUSTER_WAVES_THRESHOLD = 4.0
 # and SFB all live here in block-scaled GEMMs, so the per-config buffer
 # counts must keep their combined column count under this cap.
 SM100_TMEM_COLS = 512
+SM107_EXCLUSIVE_TMEM_COLS = 576
 MAX_TMEM_MMA_SLOTS = 2
 MAX_COMPACT_BLOCKSCALED_TMEM_MMA_SLOTS = 3
 # Cutlass blockscaled SMEM/TMEM layouts always tile 4 mma-atom K-mode
@@ -1164,6 +1165,14 @@ GROUPED_GEMM_CONFIGS.update(
     }
 )
 
+_SM107_K128_WGRAD_CONFIG = "sm107_training_wgrad_2cta2mma_bm512_bn256_bk128"
+GROUPED_GEMM_CONFIGS[_SM107_K128_WGRAD_CONFIG] = {
+    **GROUPED_GEMM_CONFIGS[_TRAINING_LARGE_BATCH_WGRAD_CONFIG],
+    "BLOCK_SIZE_K": 128,
+    "NUM_SMEM_BUFFERS": 2,
+}
+
+
 DEFAULT_GROUPED_GEMM_CONFIG = "2cta2mma_bm512_bn256"
 DEFAULT_FP32_GROUPED_GEMM_CONFIG = "2cta1mma_bm256_bn256"
 DEFAULT_GROUPED_GEMM_WGRAD_CONFIG = "2cta1mma_bm256_bn256"
@@ -1487,8 +1496,9 @@ def derive_blockscaled_num_tmem_buffers(
     num_mmas: int,
     overlapping_accum: bool = False,
     max_tmem_buffers: int | None = None,
+    tmem_cols: int = SM100_TMEM_COLS,
 ) -> int:
-    """Choose the deepest accumulator pipeline that fits SM100 TMEM."""
+    """Choose the deepest accumulator pipeline that fits the allocated TMEM columns."""
     if max_tmem_buffers is None:
         max_tmem_buffers = MAX_TMEM_MMA_SLOTS
         if block_n <= 64 and not overlapping_accum:
@@ -1503,7 +1513,7 @@ def derive_blockscaled_num_tmem_buffers(
             num_tmem_buffers=candidate,
             overlapping_accum=overlapping_accum and candidate == 2,
         )
-        if cols <= SM100_TMEM_COLS:
+        if cols <= tmem_cols:
             return candidate
     raise AssertionError(
         f"no block-scaled TMEM stage count fits BLOCK_M={block_m}, BLOCK_N={block_n}"

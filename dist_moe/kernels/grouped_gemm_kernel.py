@@ -24,6 +24,7 @@ from ._dsl_compat import thread_exit
 from .blockscaled_quantization_common import device_trap
 from .config import blockscaled_epilogue_subtile_divisor
 from .grouped_gemm_tiles import (
+    _is_sm107_target,
     native_mma_tile,
     release_acc,
     split_atom_accum,
@@ -414,15 +415,20 @@ _L2_EVICT_FIRST = 0x12F0000000000000
 
 
 @cute.jit
-def _weight_l2_policy(group_rows, token_tile: cutlass.Constexpr[int]):
+def _weight_l2_policy(
+    group_rows,
+    token_tile: cutlass.Constexpr[int],
+    normal_on_sm107: cutlass.Constexpr[bool] = False,
+):
     """Return the L2 policy for one group's weight loads (B, or A in a swapped GEMM).
 
-    rows <= token_tile -> evict-first: each weight tile is read once, so it
-                          doesn't push out the reused activations and outputs
-    rows >  token_tile -> normal: every weight tile is re-read per token tile
+    The SM107 compact MXFP8 and 128-row BF16 forward paths use normal
+    eviction. Other paths evict a weight tile first if the group reads it
+    only once and use normal eviction when additional token tiles reuse it.
     """
-    # Computed as arithmetic: a policy returned from a dynamic `if` fails to
-    # compile in the fused-SwiGLU dispatch kernels.
+    if cutlass.const_expr(normal_on_sm107 and _is_sm107_target()):
+        return cutlass.Int64(_L2_EVICT_NORMAL)
+    # Arithmetic keeps the dynamic policy selection valid in fused SwiGLU.
     larger = cutlass.Int64(group_rows > cutlass.Int32(token_tile))
     return cutlass.Int64(_L2_EVICT_FIRST) + larger * cutlass.Int64(
         _L2_EVICT_NORMAL - _L2_EVICT_FIRST
@@ -1706,7 +1712,13 @@ class GroupedGemmKernel:
                     token_tile = (
                         self.BLOCK_SIZE_N if self.SWAP_AB else self.BLOCK_SIZE_M
                     )
-                    weight_policy = _weight_l2_policy(token_rows, token_tile)
+                    weight_policy = _weight_l2_policy(
+                        token_rows,
+                        token_tile,
+                        normal_on_sm107=(
+                            self.a_dtype == cutlass.BFloat16 and token_tile == 128
+                        ),
+                    )
 
                 # Loop while current tile_idx falls within this group.
                 while work.is_valid_tile and work.group_idx == g:

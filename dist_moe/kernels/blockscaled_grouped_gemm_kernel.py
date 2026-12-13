@@ -38,12 +38,14 @@ from .blockscaled_gemm_tiles import (
     _prepare_blockscaled_problem_tensormaps,
     _sm103_mma_consumer_tile,
     _stage_a_global_scale_inv,
+    _tma_b_for_mma_n,
     _tma_wait_and_arm_expect_tx,
 )
 from .config import (
     blockscaled_epilogue_subtile_divisor,
     EPILOGUE_SUBTILE_AUTO,
     MMA_INST_TILE_K,
+    SM107_EXCLUSIVE_TMEM_COLS,
     uses_paged_blockscaled_scale_rows,
 )
 from .grouped_gemm_kernel import (
@@ -66,9 +68,11 @@ from .params import (
     GroupedGemmTmaPipeline,
     swap_ab_pointer_strides,
 )
+from .grouped_gemm_tiles import _is_sm107_target
 from .tile_scheduler import (
     _FPROP,
     _get_bufidx_phase,
+    _subtile_valid_n,
     _WGRAD,
     DynamicTileScheduler,
     GroupedProblemVisitor,
@@ -279,6 +283,7 @@ class BlockScaledGroupedGemmKernel:
     # 2-tile ring measured perf-neutral so far, so every kernel currently
     # runs the default of 1).
     SM103_SF_RING_TILES: int = 1
+    EXCLUSIVE_TMEM: bool = False
 
     def __init__(
         self,
@@ -666,11 +671,36 @@ class BlockScaledGroupedGemmKernel:
             self.c_dtype, self.c_layout, self.epi_tile, self.NUM_C_STAGES
         )
 
-        # Block-scaled SFA/SFB live in TMEM after the accumulator, so the
-        # acc-only allocation size is not enough — the s2t SF copy would
-        # write OOB. Always grab the full 512 TMEM cols. (Bug: BN=256 IMA
-        # — at BN=128 the SFB copy happened to fit; at BN=256 it didn't.)
-        self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols("sm_100")
+        # The scale-factor tensors follow the accumulators in the same allocation.
+        self.num_tmem_alloc_cols = (
+            SM107_EXCLUSIVE_TMEM_COLS
+            if self.EXCLUSIVE_TMEM
+            else cute.arch.get_max_tmem_alloc_cols("sm_100")
+        )
+
+    @cute.jit
+    def _allocate_tmem(self, holding_buf):
+        """Acquire the TMEM columns for this cluster's accumulators and scales."""
+        options = {"arch": "sm_107"} if cutlass.const_expr(self.EXCLUSIVE_TMEM) else {}
+        cute.arch.alloc_tmem(
+            self.num_tmem_alloc_cols,
+            holding_buf,
+            is_two_cta=(self.NUM_CTAS == 2),
+            **options,
+        )
+
+    @cute.jit
+    def _deallocate_tmem(self, tmem_ptr):
+        """Release the cluster's allocation and its exclusive permit after the peer rendezvous."""
+        options = {"arch": "sm_107"} if cutlass.const_expr(self.EXCLUSIVE_TMEM) else {}
+        cute.arch.dealloc_tmem(
+            tmem_ptr,
+            self.num_tmem_alloc_cols,
+            is_two_cta=(self.NUM_CTAS == 2),
+            **options,
+        )
+        if cutlass.const_expr(self.EXCLUSIVE_TMEM):
+            cute.arch.relinquish_tmem_alloc_permit(is_two_cta=(self.NUM_CTAS == 2))
 
     @property
     def _a_global_scale_inv_smem_size(self) -> int:
@@ -1414,6 +1444,19 @@ class BlockScaledGroupedGemmKernel:
                     use_device_tensormaps,
                 )
 
+    def _uses_sm107_mma_n(self) -> bool:
+        """Select runtime N for a single MXFP8 token atom in swapped FPROP."""
+        return (
+            _is_sm107_target()
+            and self.SWAP_AB
+            and self.problem_type == _FPROP
+            and self.NUM_CTAS == 2
+            and self.BLOCK_SIZE_M // self.NUM_MMAS == 256
+            and self.BLOCK_SIZE_N == self.MMA_ATOM_N == 256
+            and self.a_dtype == self.b_dtype == cutlass.Float8E4M3FN
+            and self.a_major_mode == self.b_major_mode == tcgen05.OperandMajorMode.K
+        )
+
     def _tma_weights_ahead_enabled(self) -> bool:
         """Whether to issue B/SFB (weight) TMA loads ahead of the
         ``_before_tma_producer_tile`` gate. Only meaningful when that hook
@@ -1431,6 +1474,7 @@ class BlockScaledGroupedGemmKernel:
         tensormaps: cute.Tensor,
         tile_producer_hook_tensor: cute.Tensor,
         use_device_tensormaps: cutlass.Constexpr[bool],
+        b_layout,
     ):
         M, N, K = problem.mnk
         accum_cnt_smem = cutlass.Int32(0)
@@ -1610,6 +1654,18 @@ class BlockScaledGroupedGemmKernel:
                     a_cache_policy = None
                     if cutlass.const_expr(self.problem_type == _FPROP and self.SWAP_AB):
                         a_cache_policy = _weight_l2_policy(n_size, self.BLOCK_SIZE_N)
+                    b_operand = None
+                    if cutlass.const_expr(self._uses_sm107_mma_n()):
+                        mma_n = cute.round_up(
+                            _subtile_valid_n(n_size, tile_n_idx, self.BLOCK_SIZE_N), 16
+                        )
+                        b_operand = _tma_b_for_mma_n(
+                            pipeline.gB,
+                            b_layout,
+                            mma_n,
+                            self.BLOCK_SIZE_N,
+                            sync.cluster_cta_rank,
+                        )
                     accum_cnt_smem = _blockscaled_tma_load_tile(
                         pipeline,
                         sync,
@@ -1625,6 +1681,7 @@ class BlockScaledGroupedGemmKernel:
                         weights_ahead=weights_ahead,
                         WEIGHTS_AHEAD=self._tma_weights_ahead_enabled(),
                         a_cache_policy=a_cache_policy,
+                        b_operand=b_operand,
                     )
 
                 accum_cnt_out += cutlass.Int32(1)
@@ -1697,6 +1754,14 @@ class BlockScaledGroupedGemmKernel:
                     FRESH_TILED_MMA=False,
                 )
             else:
+                dynamic_n = None
+                if cutlass.const_expr(self._uses_sm107_mma_n()):
+                    dynamic_n = cute.round_up(
+                        _subtile_valid_n(
+                            visitor.n_size, work.tile_n_idx, self.BLOCK_SIZE_N
+                        ),
+                        16,
+                    )
                 accum_cnt_smem = _blockscaled_mma_consumer_tile(
                     pipeline,
                     sync,
@@ -1710,6 +1775,7 @@ class BlockScaledGroupedGemmKernel:
                     OVERLAPPING_ACCUM=self.OVERLAPPING_ACCUM,
                     cta_group=self.cta_group,
                     sf_dtype=self.sf_dtype,
+                    dynamic_n=dynamic_n,
                 )
             accum_cnt_tile += cutlass.Int32(1)
             tile_idx = scheduler.advance_consumer(accum_cnt_tile)
@@ -2318,6 +2384,14 @@ class BlockScaledGroupedGemmKernel:
             dtype=self.sf_dtype,
         )
         tCtSFB = cute.make_tensor(sfb_tmem_ptr, tCtSFB_layout)
+        if cutlass.const_expr(self.EXCLUSIVE_TMEM):
+            # CuTe's per-CTA layouts include all M atoms and packed scale bytes.
+            assert cutlass.const_expr(
+                tcgen05.find_tmem_tensor_col_offset(tCtAcc_base)
+                + tcgen05.find_tmem_tensor_col_offset(tCtSFA)
+                + tcgen05.find_tmem_tensor_col_offset(tCtSFB)
+                <= self.num_tmem_alloc_cols
+            )
         tCtSFB_field = cute.make_tensor(
             tCtSFB.iterator,
             self._make_sfb_tmem_field_layout(tCtSFB_layout),

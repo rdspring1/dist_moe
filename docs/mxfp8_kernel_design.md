@@ -7,7 +7,7 @@ ownership, saved state, and the end-to-end call sequence. The
 between planner-backed scratch and device-only Mega static inference storage.
 
 **CTA** means cooperative thread array. **TMA** moves tiles between global and
-shared memory. **TMEM** holds Blackwell tensor-core accumulators.
+shared memory. **TMEM** holds tensor-core accumulators and scales.
 
 ## Outline
 
@@ -92,8 +92,40 @@ swapped contraction, not the public tensor shape. The source configuration
 helpers resolve the complete geometry before launch; the scratch planner does
 not choose another width when a layout exceeds its bound.
 
+On SM107, a two-CTA 256-row MXFP8 MMA can consume 64 contraction elements
+per instruction. Adjacent K32 fragments share a TMEM scale word. The MMA
+uses the first fragment’s shared-memory descriptors and both scale bytes,
+then advances by two fragments. TMA transfers, producer fences and the
+FP32 accumulator lifetime still follow the original K stage. Compact Mega
+inference uses a 256-row physical token tile at 128 or more expected rows
+per expert when one MMA covers the feature tile. The scheduler supplies
+the live instruction width for the last tile of each expert. For this
+compact path, TMA uses normal L2 eviction for weight reads.
+
+For staged forward with a single 256-column token atom, the two CTAs split
+the live token width rounded to 16. The second CTA moves its B operand
+origin by half the change in width. Both CTAs keep the compiled shared-memory
+layout and the same transaction counts.
+
+On SM107, the automatic Mega training schedule uses a 128-row token tile
+and completes FC13 before FC2 when saving both column-quantized WGRAD
+operands and expecting 64–128 rows per local expert. Recompute uses the
+same host row estimate. Staged WGRAD and Mega dispatch backward use static
+assignment when the weight tiles of one expert fill at least one wave of
+resident clusters.
+
 <a id="staged-forward"></a>
 ## Staged forward
+
+For an automatic SM107 forward with 64–128 expected rows per expert, the
+staged pipeline can select between N128 and its usual tile per rank. The
+smaller physical tile uses independent accumulators and a static schedule.
+Both launches address the same planned row-quantized operands, saved column
+quants and peer outputs. Staged DGRAD reuses the per-rank choice, and the
+recompute launches additionally consume the device planner predicate. The
+[BF16 kernel guide](bf16_kernel_design.md) describes the shared tile-count
+criterion and occupancy requirements.
+
 
 The staged path executes two distributed kernels:
 
@@ -253,6 +285,15 @@ Mega backward replaces the separate DGRAD/WGRAD pairs with
 `mega_blockscaled_grouped_gemm_dgrad_wgrad_dispatch` and
 `mega_blockscaled_grouped_gemm_dgrad_wgrad_swiglu_bwd_combine`.
 
+On SM107, the fused combine backward can assign two 256-row M atoms to a
+cluster for BF16 weight-gradient output. A 512×256 tile shares B across
+both atoms. Its single FP32 accumulator uses 512 TMEM columns and the two
+packed scale layouts use eight columns each. The cluster holds the exclusive
+576-column allocation permit through deallocation. The kernel checks the
+actual CuTe layout extents at compile time. The automatic policy requires
+aligned feature dimensions and enough weight tiles per expert to fill a wave
+of clusters. The padded receive capacity bounds the mean contraction length.
+
 For SiTU-GLU, the fused activation producer reuses the forward FP32 values and
 applies
 
@@ -317,7 +358,7 @@ gather/quant warps   peer loads, amax, qdata/scale stores, tile publication
 The exact warp count and split are configuration-dependent and selected with
 the complete kernel config. SMEM carries A/B qdata, SFA/SFB scale tiles,
 epilogue storage, descriptor staging, and mbarriers. TMEM holds FP32
-accumulators only.
+accumulators and packed A/B scales for the tensor instructions.
 
 <a id="saved-state-and-recomputation"></a>
 ## Saved state and recomputation

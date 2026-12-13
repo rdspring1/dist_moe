@@ -19,6 +19,11 @@ from cutlass.cute.nvgpu import tcgen05
 from .tile_scheduler import _get_bufidx_phase
 
 
+def _is_sm107_target() -> bool:
+    """Return whether CuTe is compiling for the architecture-specific SM107 target."""
+    return cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum().name == "sm_107a"
+
+
 def split_atom_accum(num_tmem_buffers: int, num_mmas: int) -> bool:
     """Whether the accumulator is handed to the epilogue one M atom at a time.
 

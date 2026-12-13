@@ -509,6 +509,7 @@ def kernel(  # noqa: C901
             num_tma_load_bytes_sf=num_tma_load_bytes_sf,
         )
         self._tma_producer_body(
+            b_layout=mB.layout,
             pipeline=pipeline,
             problem=problem,
             sync=sync,

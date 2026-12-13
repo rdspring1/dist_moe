@@ -94,6 +94,7 @@ from .config import (
     EPILOGUE_SUBTILE_AUTO,
     mixed_blockscaled_tile_prefers_deep_pipeline,
     SM100_TMEM_COLS,
+    SM107_EXCLUSIVE_TMEM_COLS,
     SMEM_LAUNCH_SAFETY_MARGIN_BYTES,
     SmemStageFitError,
     uses_paged_blockscaled_scale_rows,
@@ -314,9 +315,14 @@ def derive_chunked_mega_pipeline_config(
 ) -> dict[str, int | bool]:
     """Derive the deepest legal Mega accumulator and operand pipelines."""
     derived = dict(config)
+    tmem_cols = (
+        SM107_EXCLUSIVE_TMEM_COLS
+        if derived.get("EXCLUSIVE_TMEM", False)
+        else SM100_TMEM_COLS
+    )
     max_tmem_buffers = max(
         1,
-        SM100_TMEM_COLS // (int(derived["BLOCK_SIZE_N"]) * int(derived["NUM_MMAS"])),
+        tmem_cols // (int(derived["BLOCK_SIZE_N"]) * int(derived["NUM_MMAS"])),
     )
     num_tmem_buffers = derive_blockscaled_num_tmem_buffers(
         block_m=int(derived["BLOCK_SIZE_M"]),
@@ -324,6 +330,7 @@ def derive_chunked_mega_pipeline_config(
         num_mmas=int(derived["NUM_MMAS"]),
         overlapping_accum=bool(derived.get("OVERLAPPING_ACCUM", False)),
         max_tmem_buffers=max_tmem_buffers,
+        tmem_cols=tmem_cols,
     )
     derived["NUM_TMEM_BUFFERS"] = num_tmem_buffers
     derived["NUM_TILE_BUFFERS"] = num_tmem_buffers + 1
@@ -1595,6 +1602,29 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
     )
     world_size = symm_mem_buffer.hdl.world_size
     device_capability = torch.cuda.get_device_capability(w13.device)
+    if (
+        auto_config
+        and device_capability == (10, 7)
+        and format is weight_format is MXFP8_E4M3
+        and activation_buffer is not None
+        and return_x_wgrad_quant
+        and return_h2_wgrad_quant
+        and not explicit_schedule
+        and not interleaved_fc13
+        and routed_rows_per_group is not None
+        and 64 <= routed_rows_per_group <= 128
+        and config["BLOCK_SIZE_N"] == 256
+        and config["NUM_CTAS"] == 2
+        and config["NUM_MMAS"] == 1
+    ):
+        # A 128-row tile fits the expected expert population. Stage FC13 first
+        # so persistent CTAs can quantize its output before FC2 claims work.
+        config.update(
+            BLOCK_SIZE_N=128,
+            MMA_ATOM_N=128,
+            OVERLAPPING_ACCUM=False,
+            STAGE_ALL_FC13=True,
+        )
     if inference_derived_config and mixed_operand_widths:
         config["PIPELINE_LEAD_CHUNKS"] = 1
         row_wave_size = num_sms * DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF
@@ -1799,6 +1829,26 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
     # From 16 routed rows per SM one wide group serializes too many h2 rows per
     # CTA; four 2-warp groups run four chains.
     nvfp4_row_quant_warps = 2 if nvfp4_wide_row_quant and routed_prefill else 0
+    if config.get("EXCLUSIVE_TMEM", False):
+        if (
+            device_capability != (10, 7)
+            or format is not NVFP4
+            or weight_format is not NVFP4
+            or not config.get("COMPACT_DECODE_ROWS", False)
+            or config["BLOCK_SIZE_M"] != 256
+            or config["BLOCK_SIZE_N"] != 256
+            or config["NUM_MMAS"] != 1
+            or config.get("OVERLAPPING_ACCUM", False)
+        ):
+            raise ValueError(
+                "EXCLUSIVE_TMEM requires a compact SM107 NVFP4 256x256 tile"
+            )
+        # The 256-row tile has enough independent reductions for two teams
+        # of four warps to quantize rows alongside the wide gather.
+        wide_gather = True
+        nvfp4_high_throughput = False
+        nvfp4_wide_row_quant = True
+        nvfp4_row_quant_warps = 4
     if activation_buffer is not None and not use_device_tensormaps:
         raise ValueError(
             "GPU-offset-backed activation_buffer operands require device tensor maps; "

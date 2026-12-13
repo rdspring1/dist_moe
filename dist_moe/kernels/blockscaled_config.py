@@ -736,6 +736,34 @@ def blockscaled_staged_decode_config(
     return config
 
 
+def _use_sm107_two_atom_wgrad(
+    config: dict[str, int | bool],
+    *,
+    output_m: int,
+    output_n: int,
+    max_rows: int,
+    groups: int,
+    num_sms: int,
+) -> bool:
+    """Check whether one expert fills a wave of two-atom weight tiles.
+
+    Both feature dimensions can be the M axis in the fused backward. The
+    padded receive capacity bounds the mean contraction length across local
+    experts without reading their routed counts from the device.
+    """
+    return (
+        config["NUM_CTAS"] == 2
+        and config["BLOCK_SIZE_K"] == 128
+        and config["BLOCK_SIZE_N"] == 256
+        and config["NUM_MMAS"] == 1
+        and output_m % 512 == 0
+        and output_n % 512 == 0
+        and (output_m // 512) * (output_n // 256) >= max(1, num_sms // 2)
+        # Allow one 128-row scale tile of routing padding per expert.
+        and max_rows <= (1024 + 128) * groups
+    )
+
+
 def blockscaled_training_config(
     dtype: BlockScaledFormatSpec,
     *,

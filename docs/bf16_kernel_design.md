@@ -53,7 +53,20 @@ Rows never cross expert boundaries. Tail rows and columns are predicated.
 Host-side configuration chooses one- or two-CTA clusters, tile M/N/K, pipeline
 depth, epilogue subdivision, and static or dynamic scheduling. These choices
 are compile-time CuTe parameters and form a performance-sensitive
-specialization contract.
+specialization contract. On SM107, 128-row BF16 forward tiles use normal L2
+eviction for TMA weight reads.
+
+For dense weights on SM107, training with 32–128 expected rows per local
+expert and fused SwiGLU inference with 64–128 can select between
+a one-CTA 128×256 tile and the two-CTA 256×256 training tile when the
+feature dimension and local expert count supply a full SM wave. Each rank
+counts how many tiles of each size its actual expert populations require.
+It chooses the smaller tile when its tile count is at most 1.5 times the
+larger tile count. This reduces padded arithmetic for partially filled experts
+while preserving weight-panel reuse for hot experts. The launch sequence
+contains both geometries with complementary device predicates. The planner's
+recompute flag masks both predicates when saved activations are available.
+Both geometries write to the same activation offsets or symmetric peer outputs.
 
 DGRAD, WGRAD, two-CTA FPROP and padded FPROP patch the activation (A) TMA
 descriptor once per expert, after the previous expert's last load lands. One-CTA
@@ -254,7 +267,12 @@ Both operands may be ordinary tensors or device byte offsets into the shared
 activation buffer. The kernel reads those offsets on device, so dynamic save or
 recompute policy causes no CPU synchronization. MMA accumulates in FP32 TMEM.
 The epilogue either overwrites a BF16/FP32 destination or uses reduce-add stores
-for configured in-place accumulation.
+for configured in-place accumulation. On SM107 the automatic BF16 WGRAD
+scheduler assigns tiles statically when one expert has enough weight tiles
+to fill the resident clusters. In the routed-tile training regime, the
+large-batch M512 weight-gradient tile uses two K128 operand stages for BF16
+gradient output. It retains its two store stages. An explicit scheduler
+selection takes precedence.
 
 <a id="synchronization"></a>
 ## Synchronization

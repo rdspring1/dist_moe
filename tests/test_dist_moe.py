@@ -707,6 +707,94 @@ class DistMoeConfigTest(unittest.TestCase):
         self.assertIsNotNone(narrowed)
         self.assertEqual(narrowed["BLOCK_SIZE_N"], 128)
 
+    def test_sm107_routed_tile_admission(self) -> None:
+        """Admit aligned full feature waves only in the measured mean-row range.
+
+        The CPU shape check covers both selectors before any device predicate
+        is allocated. The replay test covers the actual per-expert counts.
+        """
+        from dist_moe._execution import _supports_routed_gemm_tiles
+
+        counts_E = torch.empty(96, dtype=torch.int32)
+        select = partial(
+            _supports_routed_gemm_tiles,
+            counts_E,
+            hidden_dim=7168,
+            intermediate_dim=1536,
+            num_sms=212,
+            min_rows_per_expert=32,
+        )
+        with mock.patch.object(
+            torch.cuda, "get_device_capability", return_value=(10, 7)
+        ):
+            self.assertTrue(select(32 * 96))
+            self.assertTrue(select(128 * 96))
+            self.assertFalse(select(32 * 96 - 1))
+            self.assertFalse(select(128 * 96 + 1))
+            self.assertFalse(select(64 * 96, intermediate_dim=512))
+            self.assertFalse(select(64 * 96, hidden_dim=7168 + 32))
+        with mock.patch.object(
+            torch.cuda, "get_device_capability", return_value=(10, 3)
+        ):
+            self.assertFalse(select(128 * 96))
+
+    def test_sm107_two_atom_weight_tile_admission(self) -> None:
+        """Select complete M512 weight tiles only when an expert can fill a cluster wave."""
+        config = blockscaled_config_impl.blockscaled_training_config(
+            blockscaled_config_impl.MXFP8_E4M3
+        )
+        choose = partial(
+            blockscaled_config_impl._use_sm107_two_atom_wgrad,
+            config,
+            max_rows=61312,
+            groups=96,
+            num_sms=212,
+        )
+        self.assertTrue(choose(output_m=7168, output_n=3072))
+        self.assertFalse(choose(output_m=7168, output_n=1024))
+        self.assertFalse(choose(output_m=7168, output_n=3072 + 128))
+        self.assertFalse(choose(output_m=7168 + 128, output_n=3072))
+        self.assertFalse(choose(output_m=7168, output_n=3072, max_rows=2048 * 96))
+
+    def test_sm107_compact_tile_and_chunk_alignment(self) -> None:
+        """Exercise compact MXFP8 and NVFP4 with 128 expected rows per expert.
+
+        Exact tile and chunk sizes tie the architecture choice to the layout
+        used for scratch planning. A fixed kernel configuration bypasses it.
+        """
+        args = dict(
+            format=blockscaled_config_impl.MXFP8_E4M3,
+            num_tokens=2048,
+            topk=6,
+            num_local_experts=96,
+            hidden_dim=7168,
+            intermediate_dim=3072,
+            num_sms=212,
+            routing_capacity=61_440,
+            mega=True,
+            interleaved_fc13=True,
+        )
+        for sm107, tile, chunk in ((False, 192, 384), (True, 256, 256)):
+            with self.subTest(sm107=sm107):
+                config = inference_config_impl._blockscaled_inference_config(
+                    **args, sm107=sm107
+                )
+                self.assertEqual(config["BLOCK_SIZE_N"], tile)
+                self.assertEqual(config["MMA_ATOM_N"], tile)
+                self.assertEqual(config["PIPELINE_CHUNK_ROWS"], chunk)
+                self.assertTrue(config["NATIVE_MMA_TAILS"])
+        args["format"] = blockscaled_config_impl.NVFP4
+        config = inference_config_impl._blockscaled_inference_config(**args, sm107=True)
+        self.assertTrue(config["EXCLUSIVE_TMEM"])
+        self.assertFalse(config["OVERLAPPING_ACCUM"])
+        explicit = {"BLOCK_SIZE_N": 128}
+        self.assertEqual(
+            inference_config_impl._blockscaled_inference_config(
+                **args, sm107=True, config=explicit
+            ),
+            explicit,
+        )
+
     def test_decode_routing_gate_needs_resident_ctas(self) -> None:
         """Decode routing runs only if every CTA fits on the GPU at once.
 
@@ -2071,6 +2159,96 @@ class DistMoeBufferTest(unittest.TestCase):
 @unittest.skipUnless(_is_blackwell(), "Blackwell CUDA device required")
 class DistMoeKernelTest(unittest.TestCase):
     """Numerical tests for CuTe grouped GEMM and distributed MoE."""
+
+    def test_route_tile_predicates_follow_counts_and_recompute_on_replay(self) -> None:
+        """Replay a fixed set of rank-local tile and recompute predicates."""
+        counts_E = torch.tensor([64, 64, 64, 320], device="cuda", dtype=torch.int32)
+        recompute_1 = torch.zeros(1, device="cuda", dtype=torch.int32)
+        routing_metadata_impl.routed_gemm_tile_predicates(counts_E, recompute_1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            flags = routing_metadata_impl.routed_gemm_tile_predicates(
+                counts_E, recompute_1
+            )
+        for counts, recompute, small in (
+            ([64, 64, 64, 320], 1, 1),
+            ([96, 160, 96, 160], 0, 1),
+            ([0, 256, 0, 256], 1, 0),
+            ([512, 512, 512, 512], 0, 0),
+            ([0, 0, 0, 0], 1, 1),
+        ):
+            counts_E.copy_(torch.tensor(counts, dtype=counts_E.dtype, device="cuda"))
+            recompute_1.fill_(recompute)
+            graph.replay()
+            self.assertEqual(
+                flags.tolist(),
+                [small, 1 - small, recompute * small, recompute * (1 - small)],
+            )
+
+    def test_mxfp8_two_cta_scale_pairs_and_major_modes(self) -> None:
+        """Check two-CTA MXFP8 against exact scaled integer dot products.
+
+        Independent scales on adjacent K32 blocks distinguish both bytes used
+        by a K64 instruction. Transposed storage exercises both descriptor
+        major-mode fields. Swapping the operands adds a 128-row token tail.
+        """
+        from dist_moe.kernels.blockscaled_grouped_gemm import (
+            blockscaled_grouped_gemm_fprop,
+        )
+        from dist_moe.kernels.config import derive_blockscaled_grouped_gemm_config
+        from dist_moe.kernels.scale_factor_layout import natural_to_cublas_blocked
+
+        generator = torch.Generator(device="cuda").manual_seed(309)
+        options = {"device": "cuda", "generator": generator}
+        x_MK = torch.randint(-2, 3, (512, 512), **options).to(torch.float8_e4m3fn)
+        w_ENK = torch.randint(-2, 3, (2, 512, 512), **options).to(x_MK.dtype)
+        x_scale_MQ = torch.exp2(torch.randint(-2, 2, (512, 16), **options).float())
+        w_scale_ENQ = torch.exp2(torch.randint(-2, 2, (2, 512, 16), **options).float())
+        dense_x_MK = x_MK.float() * x_scale_MQ.repeat_interleave(32, dim=-1)
+        dense_w_ENK = w_ENK.float() * w_scale_ENQ.repeat_interleave(32, dim=-1)
+        counts = (128, 384)
+        expected_MN = torch.cat(
+            [
+                a @ b.T
+                for a, b in zip(dense_x_MK.split(counts), dense_w_ENK, strict=True)
+            ]
+        ).bfloat16()
+        split_sizes_E = torch.tensor(counts, device="cuda", dtype=torch.int32)
+        packed_x_scale = natural_to_cublas_blocked(
+            x_scale_MQ.to(torch.float8_e8m0fnu), is_a=True
+        )
+        packed_w_scale = natural_to_cublas_blocked(
+            w_scale_ENQ.to(torch.float8_e8m0fnu), is_a=False
+        )
+        for a_mn, b_mn, swap in (
+            (False, False, False),
+            (True, False, False),
+            (False, True, False),
+            (True, True, False),
+            (False, False, True),
+        ):
+            with self.subTest(a_mn=a_mn, b_mn=b_mn, swap=swap):
+                config = derive_blockscaled_grouped_gemm_config(
+                    num_ctas=2,
+                    block_m=256,
+                    block_n=256 if swap else 128,
+                    swap_ab=swap,
+                    overlapping_accum=swap,
+                )
+                actual_MN = blockscaled_grouped_gemm_fprop(
+                    x_MK.T.contiguous().T if a_mn else x_MK,
+                    (
+                        w_ENK.transpose(1, 2).contiguous().transpose(1, 2)
+                        if b_mn
+                        else w_ENK
+                    ),
+                    packed_x_scale.reshape(-1),
+                    packed_w_scale.reshape(-1),
+                    split_sizes_E,
+                    config=config,
+                    use_device_tensormaps=True,
+                )
+                torch.testing.assert_close(actual_MN, expected_MN, rtol=0, atol=0)
 
     def test_scale_and_sum_no_copy_matches_copy(self) -> None:
         """The no-copy top-k sum gives the copying call's exact bits.

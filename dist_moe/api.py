@@ -41,6 +41,9 @@ from ._context import (
     _unregister_context,
 )
 from ._execution import (
+    _launch_routed_gemm,
+    _RoutedGemmTiles,
+    _supports_routed_gemm_tiles,
     _KernelAutogradContext,
     _postprocess_wgrad,
     _resolve_execution_options,
@@ -876,6 +879,43 @@ def _model_config(
     )
 
 
+def _bf16_routed_tiles(
+    config: Config,
+    counts_E: torch.Tensor,
+    fprop_config: str | None,
+    combine_config: str | None,
+    block_major_weights: bool,
+    routed_rows: int,
+    recompute_1: torch.Tensor | None = None,
+) -> _RoutedGemmTiles | None:
+    """Choose automatic BM128/BM256 BF16 schedules for eligible dense weights."""
+    from .kernels.config import _TRAINING_WGRAD_CONFIG
+
+    original = None if config.inference else _TRAINING_WGRAD_CONFIG
+    if (
+        config.bf16_grouped_gemm_preset is not None
+        or block_major_weights
+        or fprop_config != original
+        or combine_config != original
+        or not _supports_routed_gemm_tiles(
+            counts_E,
+            routed_rows,
+            config.hidden_dim,
+            config.intermediate_dim,
+            config.num_sms,
+            min_rows_per_expert=64 if config.inference else 32,
+        )
+    ):
+        return None
+    from ._routing_metadata import routed_gemm_tile_predicates
+
+    return _RoutedGemmTiles(
+        routed_gemm_tile_predicates(counts_E, recompute_1),
+        "1cta1mma_bm128_bn256",
+        _TRAINING_WGRAD_CONFIG,
+    )
+
+
 def _bf16_compute_config(
     config: Config,
     *,
@@ -925,8 +965,8 @@ def plan_memory(  # noqa: C901 -- resolve one coherent activation/scratch alloca
         device: Optional CUDA device used to resolve VMM physical-section
             alignment and the SM-dependent Mega inference operand envelope.
             An explicit ``config.num_sms`` resolves the device-only Mega
-            envelope without a device. Without either, its envelope remains
-            unresolved; other byte requirements remain logical.
+            envelope across supported tile policies when the target is unknown.
+            Without either, its envelope remains unresolved.
 
     Returns:
         Immutable memory plan shared by prefetch and context allocation.
@@ -1009,13 +1049,22 @@ def plan_memory(  # noqa: C901 -- resolve one coherent activation/scratch alloca
         from ._inference_memory import _inference_operand_bytes
 
         num_sms = config.num_sms
-        if num_sms is None:
-            num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        sm107 = None
+        if num_sms is None or (
+            device is not None
+            and (isinstance(device, int) or torch.device(device).type == "cuda")
+            and torch.cuda.is_available()
+        ):
+            properties = torch.cuda.get_device_properties(device)
+            sm107 = (properties.major, properties.minor) == (10, 7)
+            if num_sms is None:
+                num_sms = properties.multi_processor_count
         inference_operand_bytes = _inference_operand_bytes(
             config,
             ep_size=ep_size,
             capacity_rows=model_config.max_recv_tokens,
             num_sms=num_sms,
+            sm107=sm107,
         )
         device_scratch = max(device_scratch, inference_operand_bytes)
     if config.inference:
@@ -2116,6 +2165,25 @@ class _Bf16Autograd(torch.autograd.Function):
         if fprop_config is None:
             fprop_config = _decode_swap_ab_config(estimated_num_recv_rows, w13_EFD)
             combine_config = _decode_swap_ab_config(estimated_num_recv_rows, w2_EDF)
+        routed_tiles = (
+            _bf16_routed_tiles(
+                config,
+                routing.num_tokens_per_local_experts,
+                fprop_config,
+                combine_config,
+                block_major_weights,
+                estimated_num_recv_rows,
+            )
+            if save_for_backward
+            or (
+                config.inference
+                and config.activation in ("swiglu", "swiglu_clamped")
+                and options.swiglu_clip_stats_out_3 is None
+            )
+            else None
+        )
+        if config.inference and routed_tiles is not None:
+            fprop_config = combine_config = routed_tiles.wide
         fused_swiglu_forward = (
             config.activation in ("swiglu", "swiglu_clamped")
             and options.swiglu_clip_stats_out_3 is None
@@ -2142,7 +2210,9 @@ class _Bf16Autograd(torch.autograd.Function):
             # The outer operation owns input publication and peer barriers.
             # Actual row counts stay on-device; this estimate only selects a
             # launch configuration and never truncates the routed rows.
-            dist_grouped_gemm_fprop_dispatch(
+            _launch_routed_gemm(
+                dist_grouped_gemm_fprop_dispatch,
+                routed_tiles,
                 x=x_TD,
                 w=w13_EFD,
                 num_tokens_per_local_expert=routing.num_tokens_per_local_experts,
@@ -2186,7 +2256,9 @@ class _Bf16Autograd(torch.autograd.Function):
                     clip_limit=options.swiglu_clip_limit,
                     max_rows=max_recv_rows,
                 )
-            h3_MD = dist_grouped_gemm_fprop_combine(
+            h3_MD = _launch_routed_gemm(
+                dist_grouped_gemm_fprop_combine,
+                routed_tiles,
                 x=forward_plan.h2_offset,
                 w=w2_EDF,
                 num_tokens_per_local_expert=routing.num_tokens_per_local_experts,
@@ -2417,6 +2489,23 @@ class _Bf16Autograd(torch.autograd.Function):
             routed_rows=estimated_num_recv_rows,
             num_groups=w13_EFD.shape[0],
         )
+        routed_tiles = _bf16_routed_tiles(
+            config,
+            num_recv_rows_per_local_expert_E,
+            fprop_config,
+            combine_config,
+            block_major_weights=False,
+            routed_rows=estimated_num_recv_rows,
+            recompute_1=need_recompute,
+        )
+        if routed_tiles is not None and wgrad_output_dtype is torch.bfloat16:
+            from .kernels.config import (
+                _SM107_K128_WGRAD_CONFIG,
+                _TRAINING_LARGE_BATCH_WGRAD_CONFIG,
+            )
+
+            if wgrad_config == _TRAINING_LARGE_BATCH_WGRAD_CONFIG:
+                wgrad_config = _SM107_K128_WGRAD_CONFIG
         assert fprop_config is not None and wgrad_config is not None
 
         # 3. Recompute H1/H3 only when needed. H2 is always transient scratch,
@@ -2435,7 +2524,9 @@ class _Bf16Autograd(torch.autograd.Function):
                 condition=need_recompute,
             )
             _ep_barrier(buffers.dispatch, conditional_execution=need_recompute)
-            dist_grouped_gemm_fprop_dispatch(
+            _launch_routed_gemm(
+                dist_grouped_gemm_fprop_dispatch,
+                routed_tiles,
                 x=x_offset,
                 w=w13_EFD,
                 num_tokens_per_local_expert=num_recv_rows_per_local_expert_E,
@@ -2467,7 +2558,9 @@ class _Bf16Autograd(torch.autograd.Function):
                 feature_dim=w2_EDF.shape[2],
                 dtype=w2_EDF.dtype,
             )
-            h3_saved_MD = dist_grouped_gemm_fprop_combine(
+            h3_saved_MD = _launch_routed_gemm(
+                dist_grouped_gemm_fprop_combine,
+                routed_tiles,
                 x=backward_plan.h2_offset,
                 w=w2_EDF,
                 num_tokens_per_local_expert=num_recv_rows_per_local_expert_E,
@@ -2524,7 +2617,9 @@ class _Bf16Autograd(torch.autograd.Function):
         # 5. Compute W2 then W13 gradients in dependency order. Optional
         # destinations let the kernels write directly into framework storage.
         with record_function("dist_moe_backward"):
-            dist_grouped_gemm_dgrad_dispatch(
+            _launch_routed_gemm(
+                dist_grouped_gemm_dgrad_dispatch,
+                routed_tiles,
                 dy=grad_h3_MD,
                 w=w2_EDF,
                 num_tokens_per_local_expert=num_recv_rows_per_local_expert_E,
@@ -2579,7 +2674,9 @@ class _Bf16Autograd(torch.autograd.Function):
                 config.activation in ("swiglu", "swiglu_clamped")
                 and w2_EDF.shape[2] % native_swiglu_bwd_col_multiple() == 0
             ):
-                grad_x_TKD, _ = dist_grouped_gemm_dgrad_swiglu_bwd_combine(
+                grad_x_TKD, _ = _launch_routed_gemm(
+                    dist_grouped_gemm_dgrad_swiglu_bwd_combine,
+                    routed_tiles,
                     grad_h2=backward_plan.grad_h2_offset,
                     h1=backward_plan.h1_offset,
                     w=w13_EFD,
@@ -2611,7 +2708,9 @@ class _Bf16Autograd(torch.autograd.Function):
                     feature_dim=w2_EDF.shape[2],
                     dtype=w2_EDF.dtype,
                 )
-                grad_x_TKD = dist_grouped_gemm_dgrad_combine(
+                grad_x_TKD = _launch_routed_gemm(
+                    dist_grouped_gemm_dgrad_combine,
+                    routed_tiles,
                     dy=backward_plan.grad_h1_offset,
                     w=w13_EFD,
                     num_tokens_per_local_expert=num_recv_rows_per_local_expert_E,

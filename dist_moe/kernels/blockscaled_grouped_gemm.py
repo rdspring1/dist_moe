@@ -830,6 +830,7 @@ def _blockscaled_grouped_gemm(  # noqa: C901
         num_sms = num_sms_per_device()
 
     if config is None:
+        capability = torch.cuda.get_device_capability(a.device)
         config = auto_blockscaled_config(
             GM=problem.GM,
             G=problem.G,
@@ -840,11 +841,21 @@ def _blockscaled_grouped_gemm(  # noqa: C901
             weight_format=weight_format,
             m_multiple_of=split_size_multiple_of,
             problem_type=problem_type,
-            enable_sm103_ultra=(
-                torch.cuda.get_device_capability(a.device)
-                == sm103.SM103_COMPUTE_CAPABILITY
-            ),
+            enable_sm103_ultra=capability == sm103.SM103_COMPUTE_CAPABILITY,
         )
+        if (
+            problem_type == _WGRAD
+            and format is MXFP8_E4M3
+            and weight_format is MXFP8_E4M3
+            and capability == (10, 7)
+        ):
+            # Contiguous weight tiles have the same K within each group. With
+            # a full wave per group, static assignment removes the claim counter.
+            output_tiles = (problem.GM // config["BLOCK_SIZE_M"]) * (
+                problem.N // config["BLOCK_SIZE_N"]
+            )
+            if output_tiles >= max(1, num_sms // config["NUM_CTAS"]):
+                config["STATIC_SCHEDULER"] = True
     cfg = config
     if cfg.get("USE_SM103_ULTRA", False):
         capability = torch.cuda.get_device_capability(a.device)

@@ -38,6 +38,7 @@ from .grouped_gemm_kernel import (
     _make_tensor_for_tensormap_update,
     _require_valid_activation_buffer_range,
 )
+from .grouped_gemm_tiles import _is_sm107_target
 from .params import (
     BlockscaledTensormapParams,
     BlockscaledTensormapProblem,
@@ -195,6 +196,15 @@ def _blockscaled_tma_issue_weights_ahead(
 
 
 @cute.jit
+def _tma_b_for_mma_n(gB, b_layout, mma_n, block_n, cluster_cta_rank):
+    """Match the second CTA's TMA origin to its half of the instruction N."""
+    delta = cluster_cta_rank * ((mma_n - block_n) // 2)
+    origin = cute.make_tensor(gB.iterator, b_layout)
+    shifted = cute.domain_offset((delta, 0, 0), origin)
+    return cute.make_tensor(shifted.iterator, gB.layout)
+
+
+@cute.jit
 def _blockscaled_tma_load_tile(
     pipeline: GroupedGemmTmaPipeline,
     sync: GroupedGemmPipelineSync,
@@ -210,7 +220,9 @@ def _blockscaled_tma_load_tile(
     weights_ahead: cutlass.Int32,
     WEIGHTS_AHEAD: cutlass.Constexpr[bool] = False,
     a_cache_policy=None,
+    b_operand=None,
 ) -> cutlass.Int32:
+    gB = pipeline.gB if b_operand is None else b_operand
     a_axis, b_axis, sfa_axis, sfb_axis = tile_axes
     a_l, b_l, sfa_l, sfb_l = group_axes
     (
@@ -363,7 +375,7 @@ def _blockscaled_tma_load_tile(
                 )
                 cute.copy(
                     pipeline.tma_atom_b,
-                    pipeline.gB[(None, b_axis, kk, b_l)],
+                    gB[(None, b_axis, kk, b_l)],
                     pipeline.sB[(None, buf)],
                     tma_bar_ptr=sync.ab_full_mbar + buf,
                     mcast_mask=b_full_mcast_mask,
@@ -395,7 +407,7 @@ def _blockscaled_tma_load_tile(
                 )
                 cute.copy(
                     pipeline.tma_atom_b,
-                    pipeline.gB[(None, b_axis, kk, b_l)],
+                    gB[(None, b_axis, kk, b_l)],
                     pipeline.sB[(None, buf)],
                     tma_bar_ptr=sync.ab_full_mbar + buf,
                     mcast_mask=b_full_mcast_mask,
@@ -414,11 +426,25 @@ _MXF8F6F4_FORMAT = {
 }
 
 
-def _runtime_n_mma_kind(op) -> tuple[str, int]:
+def _sm107_mxfp8_k64(op, num_kblocks: int) -> bool:
+    """Return whether two K32 fragments form a legal SM107 MXFP8 instruction."""
+    if not _is_sm107_target():
+        return False
+    return (
+        isinstance(op, tcgen05.MmaMXF8F6F4Op)
+        and op.a_dtype == cutlass.Float8E4M3FN
+        and op.b_dtype == cutlass.Float8E4M3FN
+        and op.sf_vec_size == 32
+        and op.cta_group == tcgen05.CtaGroup.TWO
+        and op.shape_mnk[0] == 256
+        and (op.b_major_mode == tcgen05.OperandMajorMode.K or op.shape_mnk[1] % 32 == 0)
+        and num_kblocks % 2 == 0
+    )
+
+
+def _blockscaled_mma_descriptor(op) -> tuple[str, int]:
     """PTX kind and the instruction descriptor without its N and scale-factor-id fields."""
     assert op.shape_mnk[0] == 256 and op.cta_group == tcgen05.CtaGroup.TWO
-    assert op.a_major_mode == tcgen05.OperandMajorMode.K
-    assert op.b_major_mode == tcgen05.OperandMajorMode.K
     if isinstance(op, tcgen05.MmaMXF4NVF4Op):
         assert op.sf_vec_size == 16
         scale_format = 0 if op.sf_dtype == cutlass.Float8E4M3FN else 1
@@ -434,14 +460,26 @@ def _runtime_n_mma_kind(op) -> tuple[str, int]:
         a_format = _MXF8F6F4_FORMAT[op.a_dtype]
         b_format = _MXF8F6F4_FORMAT[op.b_dtype]
     return kind, (
-        (a_format << 7) | (b_format << 10) | (scale_format << 23) | ((256 >> 4) << 24)
+        (a_format << 7)
+        | (b_format << 10)
+        | (scale_format << 23)
+        | ((256 >> 7) << 27)
+        | ((op.a_major_mode != tcgen05.OperandMajorMode.K) << 15)
+        | ((op.b_major_mode != tcgen05.OperandMajorMode.K) << 16)
     )
 
 
-def _runtime_n_mma(
-    kind, idesc, tCtAcc_atom, tCrA_atom, tCrB_atom, sfa_iter, sfb_iter, accumulate
+def _issue_blockscaled_mma(
+    kind,
+    idesc,
+    tCtAcc_atom,
+    tCrA_atom,
+    tCrB_atom,
+    sfa_iter,
+    sfb_iter,
+    accumulate,
 ):
-    """Issue one two-CTA block-scaled MMA whose N comes from ``idesc`` at runtime."""
+    """Issue one block-scaled MMA using the supplied instruction descriptor."""
     sfa_addr = sfa_iter.toint()
     sfb_addr = sfb_iter.toint()
     # The scale pointers carry the byte-in-column id in bits [30, 32); cute.gemm
@@ -506,10 +544,21 @@ def _blockscaled_mma_consumer_tile(  # noqa: C901
             )
 
     runtime_n = dynamic_n is not None
-    if cutlass.const_expr(runtime_n):
-        mma_kind, mma_idesc = _runtime_n_mma_kind(pipeline.tiled_mma.op)
-        # Bits [17, 23) of the instruction descriptor hold N >> 3.
-        mma_idesc = cutlass.Int32(mma_idesc) | ((dynamic_n >> 3) << 17)
+    op = pipeline.tiled_mma.op
+    num_kblocks = cute.size(pipeline.tCrA, mode=[2])
+    wide_k = cutlass.const_expr(_sm107_mxfp8_k64(op, num_kblocks))
+    explicit_descriptor = runtime_n or wide_k
+    if cutlass.const_expr(explicit_descriptor):
+        if cutlass.const_expr(runtime_n):
+            assert op.a_major_mode == op.b_major_mode == tcgen05.OperandMajorMode.K
+        mma_kind, mma_idesc = _blockscaled_mma_descriptor(op)
+        instruction_n = dynamic_n if runtime_n else cutlass.Int32(op.shape_mnk[1])
+        mma_idesc = cutlass.Int32(mma_idesc) | ((instruction_n >> 3) << 17)
+        if cutlass.const_expr(wide_k):
+            # PTX table 52, bit 31 selects K64. Its two adjacent E8M0 scales
+            # already occupy consecutive bytes of the same TMEM column.
+            mma_idesc = mma_idesc | cutlass.Int32(-(1 << 31))
+    kblocks_per_issue = 2 if wide_k else 1
     tiled_mma = pipeline.tiled_mma
     for kk in cutlass.range(num_k_tiles, unroll=KLOOP_UNROLL):
         smem_buf, smem_phase = _get_bufidx_phase(accum_cnt_smem, NUM_SMEM_BUFFERS)
@@ -527,12 +576,12 @@ def _blockscaled_mma_consumer_tile(  # noqa: C901
                 tCtSFB_compact_s2t,
             )
             tCtAcc_slot = pipeline.tCtAcc_base[(None, None, None, tmem_buf)]
-            num_kblocks = cute.size(pipeline.tCrA, mode=[2])
             NUM_MMA_ATOMS_M = cute.size(tCtAcc_slot.shape, mode=[1])
             NUM_MMA_ATOMS_N = cute.size(tCtAcc_slot.shape, mode=[2])
             if cutlass.const_expr(runtime_n):
                 assert NUM_MMA_ATOMS_N == 1
-            for kblock_idx in cutlass.range_constexpr(num_kblocks):
+            for issue_idx in cutlass.range_constexpr(num_kblocks // kblocks_per_issue):
+                kblock_idx = issue_idx * kblocks_per_issue
                 tCrA_kblock = pipeline.tCrA[(None, None, kblock_idx, smem_buf)]
                 tCrB_kblock = pipeline.tCrB[(None, None, kblock_idx, smem_buf)]
                 for mma_m_idx in cutlass.range_constexpr(NUM_MMA_ATOMS_M):
@@ -547,7 +596,7 @@ def _blockscaled_mma_consumer_tile(  # noqa: C901
                         ].iterator
                     else:
                         sfa_iter = pipeline.tCtSFA[(None, None, kblock_idx)].iterator
-                    if cutlass.const_expr(not runtime_n):
+                    if cutlass.const_expr(not explicit_descriptor):
                         tiled_mma.set(tcgen05.Field.SFA, sfa_iter)
                     for mma_n_idx in cutlass.range_constexpr(NUM_MMA_ATOMS_N):
                         tCtAcc_atom = cute.local_tile(
@@ -566,8 +615,8 @@ def _blockscaled_mma_consumer_tile(  # noqa: C901
                             ].iterator
                         else:
                             sfb_iter = tCtSFB_field[(None, None, kblock_idx)].iterator
-                        if cutlass.const_expr(runtime_n):
-                            _runtime_n_mma(
+                        if cutlass.const_expr(explicit_descriptor):
+                            _issue_blockscaled_mma(
                                 mma_kind,
                                 mma_idesc,
                                 tCtAcc_atom,
@@ -575,9 +624,11 @@ def _blockscaled_mma_consumer_tile(  # noqa: C901
                                 tCrB_atom,
                                 sfa_iter,
                                 sfb_iter,
-                                cutlass.Boolean(kk > 0)
-                                if kblock_idx == 0
-                                else cutlass.Boolean(True),
+                                (
+                                    cutlass.Boolean(kk > 0)
+                                    if kblock_idx == 0
+                                    else cutlass.Boolean(True)
+                                ),
                             )
                         else:
                             tiled_mma.set(tcgen05.Field.SFB, sfb_iter)

@@ -46,6 +46,63 @@ class BlockScaledFormat(enum.StrEnum):
     NVFP4 = _KernelBlockScaledFormat.NVFP4.value
 
 
+@dataclasses.dataclass(frozen=True)
+class _RoutedGemmTiles:
+    """Two token tile shapes that write to the same planner or symmetric output."""
+
+    predicates: torch.Tensor
+    narrow: str | dict
+    wide: str | dict | None
+
+
+def _supports_routed_gemm_tiles(
+    counts_E: torch.Tensor,
+    routed_rows: int,
+    hidden_dim: int,
+    intermediate_dim: int,
+    num_sms: int | None,
+    *,
+    min_rows_per_expert: int,
+) -> bool:
+    """Check SM107 alignment and occupancy before building replay-time predicates."""
+    groups = counts_E.numel()
+    if (
+        groups > 1024
+        or not min_rows_per_expert * groups <= routed_rows <= 128 * groups
+        or hidden_dim % 256
+        or intermediate_dim % 256
+        or torch.cuda.get_device_capability(counts_E.device) != (10, 7)
+    ):
+        return False
+    from .kernels._environment import num_sms_per_device
+
+    feature_tiles = min(hidden_dim, intermediate_dim) // 256
+    return groups * feature_tiles >= (num_sms or num_sms_per_device(counts_E.device))
+
+
+def _launch_routed_gemm(
+    kernel: Callable,
+    tiles: _RoutedGemmTiles | None,
+    *,
+    config: str | dict | None,
+    conditional_execution: torch.Tensor | None = None,
+    **kwargs,
+):
+    """Launch a single preset or a complementary pair with identical output ownership.
+
+    The first predicate pair selects a geometry. The second pair includes the
+    planner's recompute condition. Each launch returns a view of the same
+    caller-owned destination, independent of which geometry runs on a rank.
+    """
+    if tiles is None:
+        return kernel(
+            config=config, conditional_execution=conditional_execution, **kwargs
+        )
+    flags = tiles.predicates if conditional_execution is None else tiles.predicates[2:]
+    kernel(config=tiles.narrow, conditional_execution=flags[:1], **kwargs)
+    return kernel(config=tiles.wide, conditional_execution=flags[1:2], **kwargs)
+
+
 class _KernelAutogradContext:
     """Collect state while reusing eager autograd kernel orchestration.
 

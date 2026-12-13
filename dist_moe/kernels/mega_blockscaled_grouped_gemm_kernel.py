@@ -2294,11 +2294,13 @@ class MegaBlockScaledGroupedGemmKernel(DistBlockScaledGroupedGemmKernel):
             "problem_type",
             _FPROP if mode == cls.MEGA_FORWARD_MODE else cls.MEGA_DGRAD_PROBLEM_TYPE,
         )
-        return super().from_config(
+        kernel = super().from_config(
             config,
             mode=mode,
             **kwargs,
         )
+        kernel.EXCLUSIVE_TMEM = bool(config.get("EXCLUSIVE_TMEM", False))
+        return kernel
 
 
 class _TensorValidationCache:

@@ -1999,11 +1999,7 @@ class ChunkedMegaBlockScaledGroupedGemmKernel(base.MegaBlockScaledGroupedGemmKer
             cute.arch.cluster_wait()
 
         if warp_idx == self.EPILOG_WARP_IDS[0]:
-            cute.arch.alloc_tmem(
-                self.num_tmem_alloc_cols,
-                storage.tmem_holding_buf,
-                is_two_cta=(self.NUM_CTAS == 2),
-            )
+            self._allocate_tmem(storage.tmem_holding_buf)
         metadata_smem_ptr = cute.recast_ptr(
             storage.tensormap_buffer.data_ptr(), dtype=cutlass.Int32
         )
@@ -2300,7 +2296,10 @@ class ChunkedMegaBlockScaledGroupedGemmKernel(base.MegaBlockScaledGroupedGemmKer
                 use_global_scale_inv,
                 dispatch_gather_ptrs=mDispatchQuantGatherPtrs,
             )
-            if warp_idx == self.EPILOG_WARP_IDS[0]:
+            if (
+                cutlass.const_expr(not self.EXCLUSIVE_TMEM)
+                and warp_idx == self.EPILOG_WARP_IDS[0]
+            ):
                 cute.arch.relinquish_tmem_alloc_permit(is_two_cta=(self.NUM_CTAS == 2))
             cute.arch.barrier(
                 barrier_id=_BAR_EPILOG_SYNC,
@@ -2313,11 +2312,7 @@ class ChunkedMegaBlockScaledGroupedGemmKernel(base.MegaBlockScaledGroupedGemmKer
                         peer_cta_rank_in_cluster=cluster_cta_rank ^ 1,
                     )
                     cute.arch.mbarrier_wait(tmem_dealloc_mbar, 0)
-                cute.arch.dealloc_tmem(
-                    tmem_ptr,
-                    self.num_tmem_alloc_cols,
-                    is_two_cta=(self.NUM_CTAS == 2),
-                )
+                self._deallocate_tmem(tmem_ptr)
         elif (warp_idx >= self.FORWARD_QUANT_FIRST_WARP) and (
             warp_idx < self.FORWARD_QUANT_LAST_WARP
         ):

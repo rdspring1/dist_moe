@@ -22,7 +22,12 @@ if TYPE_CHECKING:
 
 
 def _inference_operand_bytes(
-    config: Config, *, ep_size: int, capacity_rows: int, num_sms: int
+    config: Config,
+    *,
+    ep_size: int,
+    capacity_rows: int,
+    num_sms: int,
+    sm107: bool | None = None,
 ) -> int:
     """Bound all source-selected layouts for the context's permitted local T.
 
@@ -31,6 +36,7 @@ def _inference_operand_bytes(
         ep_size: Expert-parallel rank count.
         capacity_rows: Resolved context receive bound, including row padding.
         num_sms: Actual launch SM count, needed for descriptors and tile policy.
+        sm107: Target architecture flag. None bounds both tile policies.
 
     Returns:
         Maximum physical byte requirement of its admitted inference layouts.
@@ -68,7 +74,10 @@ def _inference_operand_bytes(
     }
     token_counts.add(config.max_num_local_input_tokens)
     layouts: dict[tuple[int, bool, bool], int] = {}
-    for tokens, interleaved_fc13 in product(sorted(token_counts), (False, True)):
+    architectures = (False, True) if sm107 is None else (sm107,)
+    for tokens, interleaved_fc13, use_sm107 in product(
+        sorted(token_counts), (False, True), architectures
+    ):
         selected = _blockscaled_inference_config(
             format=format,
             num_tokens=tokens,
@@ -81,6 +90,7 @@ def _inference_operand_bytes(
             mega=True,
             interleaved_fc13=interleaved_fc13,
             config=explicit,
+            sm107=use_sm107,
         )
         if selected is None:
             selected = auto_blockscaled_config(
